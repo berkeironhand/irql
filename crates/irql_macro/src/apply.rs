@@ -55,6 +55,69 @@ pub(crate) fn inject_drop_bounds(
     }
 }
 
+/// Emit `T: SafeToDropAt<Level>` verification as body-internal
+/// assertions instead of method where-clause bounds.
+///
+/// Used by `#[irql(at = X)]` so the annotation composes with
+/// trait-impl methods that carry lifetime parameters. A method
+/// where-clause that mentions a lifetime (e.g.
+/// `Ctx<'a, Self>: SafeToDropAt<X>`) early-binds that lifetime in
+/// the impl, while a trait declaration that uses the lifetime only
+/// in argument or return positions late-binds it. `rustc` rejects
+/// the impl with `E0195` ("lifetime parameters differ in whether
+/// they are early- or late-bound") in that mismatch.
+///
+/// The body-internal form preserves the same compile-time bound
+/// check — the function-pointer reference `let _: fn() =
+/// _assert::<#ty>` forces type resolution and rejects types that do
+/// not satisfy `SafeToDropAt<Level>` — without touching the method
+/// signature, so trait/impl signature comparison is unaffected.
+/// Outer generics (lifetime, `Self`, type parameters) remain in
+/// scope at the call site, so the assertion can name argument types
+/// verbatim.
+pub(crate) fn inject_drop_assertions(
+    stmts: &mut Vec<syn::Stmt>,
+    inputs: &syn::punctuated::Punctuated<FnArg, syn::Token![,]>,
+    level: &Type,
+) {
+    let mut assertions: Vec<syn::Stmt> = Vec::new();
+    for arg in inputs {
+        match arg {
+            FnArg::Typed(pat_type) => {
+                if !matches!(&*pat_type.ty, Type::Reference(_)) {
+                    let ty = &pat_type.ty;
+                    assertions.push(parse_quote! {
+                        let _: fn() = {
+                            fn _assert_safe_to_drop_at<
+                                __T: ?::core::marker::Sized + ::irql::SafeToDropAt<#level>,
+                            >() {}
+                            _assert_safe_to_drop_at::<#ty>
+                        };
+                    });
+                }
+            }
+            FnArg::Receiver(receiver) => {
+                if receiver.reference.is_none() {
+                    assertions.push(parse_quote! {
+                        let _: fn() = {
+                            fn _assert_safe_to_drop_at<
+                                __T: ?::core::marker::Sized + ::irql::SafeToDropAt<#level>,
+                            >() {}
+                            _assert_safe_to_drop_at::<Self>
+                        };
+                    });
+                }
+            }
+        }
+    }
+    // Insert at the head of the body in the same order the args were
+    // declared so the diagnostic for a failed bound points at the
+    // first offending parameter.
+    for stmt in assertions.into_iter().rev() {
+        stmts.insert(0, stmt);
+    }
+}
+
 /// Inject the local `call_irql!` macro (and optionally `PhantomData<IRQL>`).
 ///
 /// `phantom` inserts `let _ = PhantomData::<IRQL>` to suppress "unused generic"
